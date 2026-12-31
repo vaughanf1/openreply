@@ -19,6 +19,7 @@ const navItems = [
   { label: "Inbox", href: "/inbox" },
   { label: "Campaigns", href: "/campaigns" },
   { label: "DM Logs", href: "/logs" },
+  { label: "ManyChat archive", href: "/archive" },
   { label: "Settings", href: "/settings" },
   { label: "API & MCP", href: "/integrations" },
   { label: "Diagnostics", href: "/diagnostics" },
@@ -86,7 +87,7 @@ export default function Sidebar({
                   }
                 `}
               >
-                {t(item.label)}
+                {item.href === "/archive" ? item.label : t(item.label)}
               </Link>
             );
           })}

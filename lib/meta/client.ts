@@ -970,7 +970,16 @@ export async function subscribeInstagramAccountToWebhooks(
         Authorization: `Bearer ${accessToken}`,
       },
       body: JSON.stringify({
-        subscribed_fields: ["comments", "messages"],
+        // messaging_postbacks carries the opening-DM button taps and
+        // messaging_seen the read receipts behind the no-tap fallback; without
+        // them Meta delivers comments and plain messages only, so the sequence
+        // stops after the first DM.
+        subscribed_fields: [
+          "comments",
+          "messages",
+          "messaging_postbacks",
+          "messaging_seen",
+        ],
       }),
     }
   );

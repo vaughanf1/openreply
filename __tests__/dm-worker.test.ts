@@ -42,6 +42,11 @@ const {
     operationalEvent: {
       create: vi.fn(),
     },
+    sequenceState: {
+      findFirst: vi.fn(),
+      update: vi.fn(),
+      upsert: vi.fn(),
+    },
   },
   mockSendPrivateReply: vi.fn(),
   mockSendPrivateReplyWithLinkButton: vi.fn(),
@@ -257,6 +262,9 @@ beforeEach(() => {
     workspaceId: "workspace_123",
   });
   mockPrisma.operationalEvent.create.mockResolvedValue({});
+  mockPrisma.sequenceState.findFirst.mockReset().mockResolvedValue(null);
+  mockPrisma.sequenceState.update.mockReset().mockResolvedValue({});
+  mockPrisma.sequenceState.upsert.mockReset().mockResolvedValue({});
   mockDecryptToken.mockReturnValue("decrypted_token");
   mockMatchKeywords.mockReturnValue({ matched: true, matchedKeyword: "LINK" });
   mockReserveWorkspaceDMSend.mockResolvedValue({
@@ -2166,4 +2174,144 @@ it("retains the public reply claim if sending succeeded but its log write failed
   await process({ ...createMockJob(), id: "next-poll" });
   expect(sendCommentReply).toHaveBeenCalledTimes(1);
   expect(mockSendPrivateReply).toHaveBeenCalledTimes(1);
+});
+
+describe("DM Worker — reply-driven sequence steps", () => {
+  const steps = [
+    { message: "Nice one. What's the strategy?" },
+    {
+      message: "Book a call and we'll map it out.",
+      buttonLabel: "Book a call",
+      buttonUrl: "https://example.com/call",
+    },
+  ];
+  const sequenceAutomation = {
+    ...mockAutomation,
+    dmTriggerEnabled: true,
+    sequenceSteps: steps,
+  };
+
+  function messageJob(data: Record<string, unknown> = {}) {
+    return {
+      name: "process-message",
+      data: {
+        instagramAccountId: "ig_456",
+        messageId: "mid_reply_1",
+        messageText: "I'm building a breakout bot",
+        senderId: "commenter_999",
+        ...data,
+      },
+      id: "message_job_seq",
+      attemptsMade: 0,
+    };
+  }
+
+  function stateAt(nextPosition: number, lastMessageId: string | null = null) {
+    return {
+      id: "seq_1",
+      automationId: "auto_789",
+      userId: "commenter_999",
+      nextPosition,
+      lastMessageId,
+      automation: sequenceAutomation,
+    };
+  }
+
+  it("sends the first step on the first reply and advances the state", async () => {
+    mockPrisma.sequenceState.findFirst.mockResolvedValue(stateAt(0));
+    const processor = getProcessor();
+    await processor(messageJob());
+
+    expect(mockSendDirectMessage).toHaveBeenCalledWith(
+      expect.anything(),
+      "ig_456",
+      "commenter_999",
+      "Nice one. What's the strategy?"
+    );
+    expect(mockPrisma.sequenceState.update).toHaveBeenCalledWith({
+      where: { id: "seq_1" },
+      data: { nextPosition: 1, lastMessageId: "mid_reply_1" },
+    });
+    // The reply is consumed by the sequence, not matched as a keyword.
+    expect(mockPrisma.automation.findMany).not.toHaveBeenCalled();
+  });
+
+  it("sends a step with a link as a button", async () => {
+    mockPrisma.sequenceState.findFirst.mockResolvedValue(stateAt(1));
+    const processor = getProcessor();
+    await processor(messageJob({ messageId: "mid_reply_2" }));
+
+    expect(mockSendDirectMessageWithLinkButton).toHaveBeenCalledWith(
+      expect.anything(),
+      "ig_456",
+      "commenter_999",
+      "Book a call and we'll map it out.",
+      [{ title: "Book a call", url: "https://example.com/call" }]
+    );
+    expect(mockPrisma.sequenceState.update).toHaveBeenCalledWith({
+      where: { id: "seq_1" },
+      data: { nextPosition: 2, lastMessageId: "mid_reply_2" },
+    });
+  });
+
+  it("does not resend a step when the same message is retried", async () => {
+    mockPrisma.sequenceState.findFirst.mockResolvedValue(
+      stateAt(1, "mid_reply_1")
+    );
+    const processor = getProcessor();
+    await processor(messageJob({ messageId: "mid_reply_1" }));
+
+    expect(mockSendDirectMessage).not.toHaveBeenCalled();
+    expect(mockSendDirectMessageWithLinkButton).not.toHaveBeenCalled();
+    expect(mockPrisma.sequenceState.update).not.toHaveBeenCalled();
+  });
+
+  it("leaves replies alone once the sequence has finished", async () => {
+    mockPrisma.sequenceState.findFirst.mockResolvedValue(stateAt(2));
+    mockPrisma.automation.findMany.mockResolvedValue([]);
+    const processor = getProcessor();
+    await processor(messageJob({ messageId: "mid_reply_3" }));
+
+    expect(mockSendDirectMessage).not.toHaveBeenCalled();
+    // Falls through to the ordinary keyword matching.
+    expect(mockPrisma.automation.findMany).toHaveBeenCalled();
+  });
+
+  it("enrols the person when the follow-up question is sent", async () => {
+    mockPrisma.automation.findFirst.mockResolvedValue({
+      ...sequenceAutomation,
+      followUpEnabled: true,
+      followUpMessage: "What are you working on?",
+    });
+    const processor = getProcessor();
+    await processor({
+      name: "process-followup",
+      data: {
+        instagramAccountId: "ig_456",
+        userId: "commenter_999",
+        automationId: "auto_789",
+        commenterName: "commenter_user",
+      },
+      id: "followup_job_1",
+      attemptsMade: 0,
+    });
+
+    expect(mockSendDirectMessage).toHaveBeenCalledWith(
+      expect.anything(),
+      "ig_456",
+      "commenter_999",
+      "What are you working on?"
+    );
+    expect(mockPrisma.sequenceState.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          automationId_userId: {
+            automationId: "auto_789",
+            userId: "commenter_999",
+          },
+        },
+        update: { nextPosition: 0, lastMessageId: null },
+      })
+    );
+  });
 });

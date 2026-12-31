@@ -27,6 +27,16 @@ export const authConfig = {
       ? Nodemailer({ server: smtpServer, from: emailFrom })
       : Resend({
           apiKey: process.env.RESEND_API_KEY ?? "missing-resend-api-key",
+          ...(process.env.PRIVATE_LOGIN === "1" ? {
+            // Only the signed-in Railway operator can retrieve this short-lived link.
+            maxAge: 300,
+            async sendVerificationRequest({ identifier, url }: { identifier: string; url: string }) {
+              if (!process.env.ALLOWED_EMAILS || !isEmailAllowedToSignIn(identifier)
+                || new URL(url).origin !== process.env.NEXTAUTH_URL) throw Error("Invalid sign-in request");
+              const fs = await import("node:fs/promises");
+              await fs.writeFile("/tmp/owner-login", url, { mode: 0o600 });
+            }
+          } : {}),
           from: emailFrom,
         }),
   ],
