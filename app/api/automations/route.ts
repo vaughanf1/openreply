@@ -28,6 +28,7 @@ export const dynamic = "force-dynamic";
 const sequenceStepSchema = z.object({
   message: z.string().min(1).max(1000),
   buttonLabel: z.string().max(20).optional().nullable(),
+  delaySeconds: z.number().int().min(0).max(20).optional().nullable(),
   buttonUrl: z.string().url().optional().nullable(),
 });
 

@@ -2266,6 +2266,63 @@ describe("DM Worker — reply-driven sequence steps", () => {
     expect(mockPrisma.sequenceState.update).not.toHaveBeenCalled();
   });
 
+  it("ends the sequence without sending when the person says stop", async () => {
+    mockPrisma.sequenceState.findFirst.mockResolvedValue(stateAt(0));
+    const processor = getProcessor();
+    await processor(messageJob({ messageText: "Not interested mate" }));
+
+    expect(mockSendDirectMessage).not.toHaveBeenCalled();
+    expect(mockSendDirectMessageWithLinkButton).not.toHaveBeenCalled();
+    expect(mockPrisma.sequenceState.update).toHaveBeenCalledWith({
+      where: { id: "seq_1" },
+      data: { nextPosition: 2, lastMessageId: "mid_reply_1" },
+    });
+  });
+
+  it("waits out a step's pause, claiming the reply first", async () => {
+    vi.useFakeTimers();
+    try {
+      mockPrisma.sequenceState.findFirst.mockResolvedValue({
+        ...stateAt(0),
+        automation: {
+          ...sequenceAutomation,
+          sequenceSteps: [{ message: "Slow one", delaySeconds: 10 }],
+        },
+      });
+      const processor = getProcessor();
+      const run = processor(messageJob());
+      await vi.advanceTimersByTimeAsync(9_000);
+      expect(mockSendDirectMessage).not.toHaveBeenCalled();
+      expect(mockPrisma.sequenceState.update).toHaveBeenCalledWith({
+        where: { id: "seq_1" },
+        data: { lastMessageId: "pending:mid_reply_1" },
+      });
+      await vi.advanceTimersByTimeAsync(1_500);
+      await run;
+      expect(mockSendDirectMessage).toHaveBeenCalledWith(
+        expect.anything(),
+        "ig_456",
+        "commenter_999",
+        "Slow one"
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("swallows a second message sent while a step is still pending", async () => {
+    mockPrisma.sequenceState.findFirst.mockResolvedValue({
+      ...stateAt(0, "pending:mid_reply_1"),
+      updatedAt: new Date(),
+    });
+    const processor = getProcessor();
+    await processor(messageJob({ messageId: "mid_reply_1b" }));
+
+    expect(mockSendDirectMessage).not.toHaveBeenCalled();
+    expect(mockPrisma.sequenceState.update).not.toHaveBeenCalled();
+    expect(mockPrisma.automation.findMany).not.toHaveBeenCalled();
+  });
+
   it("leaves replies alone once the sequence has finished", async () => {
     mockPrisma.sequenceState.findFirst.mockResolvedValue(stateAt(2));
     mockPrisma.automation.findMany.mockResolvedValue([]);

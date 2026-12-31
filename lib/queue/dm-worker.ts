@@ -1469,6 +1469,27 @@ export interface SequenceStep {
   message: string;
   buttonLabel?: string | null;
   buttonUrl?: string | null;
+  /** Pause before this step is sent, so replies do not land instantly. 0-20 s. */
+  delaySeconds?: number | null;
+}
+
+const MAX_STEP_DELAY_SECONDS = 20;
+/** Marks a reply whose step is still waiting out its pause. */
+const PENDING_PREFIX = "pending:";
+/** A pause that never finished (worker restart) stops blocking after this. */
+const PENDING_STALE_MS = 60_000;
+/** Messages this soon after a step was sent are part of the previous answer. */
+const BURST_WINDOW_MS = 4_000;
+
+/**
+ * A reply that means "leave me alone". The sequence ends there and nothing
+ * more is sent: a step must never answer someone who has just said no.
+ */
+export function isStopReply(text: string | null | undefined): boolean {
+  const t = (text ?? "").toLowerCase().replace(/[^a-z' ]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!t) return false;
+  if (/^(stop|unsubscribe|no|nope|nah|no thanks|no thank you|not interested|leave me alone|go away|remove me)$/.test(t)) return true;
+  return /\b(stop (messaging|texting|sending|dming)|unsubscribe|not interested|leave me alone|remove me)\b/.test(t);
 }
 
 /** The validated steps stored on Automation.sequenceSteps, or none. */
@@ -1489,6 +1510,10 @@ export function parseSequenceSteps(value: unknown): SequenceStep[] {
         typeof step.buttonUrl === "string" && /^https?:\/\//.test(step.buttonUrl)
           ? step.buttonUrl
           : null,
+      delaySeconds:
+        typeof step.delaySeconds === "number" && step.delaySeconds > 0
+          ? Math.min(MAX_STEP_DELAY_SECONDS, Math.floor(step.delaySeconds))
+          : null,
     });
   }
   return steps;
@@ -1505,7 +1530,7 @@ export function parseSequenceSteps(value: unknown): SequenceStep[] {
  * replies fall through to the owner's inbox untouched.
  */
 async function advanceSequence(job: Job<ProcessMessageJob>): Promise<boolean> {
-  const { instagramAccountId, messageId, senderId } = job.data;
+  const { instagramAccountId, messageId, messageText, senderId } = job.data;
 
   const state = await prisma.sequenceState.findFirst({
     where: {
@@ -1526,9 +1551,39 @@ async function advanceSequence(job: Job<ProcessMessageJob>): Promise<boolean> {
   // A retried job must not send the same step twice.
   if (state.lastMessageId === messageId) return true;
 
+  // People often answer in two or three quick messages. While a step is
+  // waiting out its pause for an earlier message, or has only just been sent,
+  // later messages belong to the same answer: consume them, send nothing.
+  const sinceUpdateMs = state.updatedAt
+    ? Date.now() - new Date(state.updatedAt).getTime()
+    : Number.POSITIVE_INFINITY;
+  const pending = state.lastMessageId?.startsWith(PENDING_PREFIX) ?? false;
+  const ownPending = state.lastMessageId === PENDING_PREFIX + messageId;
+  if (pending && !ownPending && sinceUpdateMs < PENDING_STALE_MS) return true;
+  if (!pending && state.lastMessageId && sinceUpdateMs < BURST_WINDOW_MS) return true;
+
+  // "Stop" / "not interested" ends the sequence: consume the reply, send nothing.
+  if (isStopReply(messageText)) {
+    await prisma.sequenceState.update({
+      where: { id: state.id },
+      data: { nextPosition: steps.length, lastMessageId: messageId },
+    });
+    return true;
+  }
+
   const step = steps[state.nextPosition];
   const { automation } = state;
   if (!hasInstagramCredentials(automation.instagramAccount)) return true;
+
+  // Claim the reply before the pause, so a retried or duplicate job cannot
+  // send this step twice while the first one is still waiting.
+  if (step.delaySeconds) {
+    await prisma.sequenceState.update({
+      where: { id: state.id },
+      data: { lastMessageId: PENDING_PREFIX + messageId },
+    });
+    await new Promise((resolve) => setTimeout(resolve, step.delaySeconds! * 1000));
+  }
 
   let context: InstagramContext;
   try {
