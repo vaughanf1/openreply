@@ -219,6 +219,10 @@ model Automation {
   // Minutes to wait after the link is delivered before sending the follow-up.
   // 0 sends it right away.
   followUpDelayMinutes Int @default(0)
+  // Conversation steps sent after the follow-up, one per inbound reply from
+  // the same person: [{ message, buttonLabel?, buttonUrl? }, ...]. Each reply
+  // advances the person one step; the state lives in SequenceState.
+  sequenceSteps Json?
   publicReplyEnabled Boolean @default(false)
   publicReplyMessage String?
   publicReplyMessages String[] @default([])
@@ -235,6 +239,7 @@ model Automation {
   dmLogs           DmLog[]
   trackedLinks     TrackedLink[]
   linkClicks       LinkClick[]
+  sequenceStates   SequenceState[]
 
   @@index([workspaceId])
   @@index([instagramAccountId])
@@ -456,3 +461,22 @@ model ManychatArchive {
   @@id([workspaceId, kind, source])
 }
 
+// Where a person is in a campaign's reply-driven sequence (see
+// Automation.sequenceSteps). One row per person per campaign; nextPosition is
+// the index of the step their next reply will receive.
+model SequenceState {
+  id                 String   @id @default(cuid())
+  workspaceId        String
+  automationId       String
+  instagramAccountId String
+  userId             String
+  nextPosition       Int      @default(0)
+  lastMessageId      String?
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  automation Automation @relation(fields: [automationId], references: [id], onDelete: Cascade)
+
+  @@unique([automationId, userId])
+  @@index([instagramAccountId, userId])
+}

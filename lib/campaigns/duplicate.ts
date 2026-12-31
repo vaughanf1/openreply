@@ -50,7 +50,7 @@ export async function duplicateCampaign({
 
   // Every setting on the row carries over. The links are recreated rather than
   // spread, since they are rows of their own.
-  const { trackedLinks, ...settings } = source;
+  const { trackedLinks, sequenceSteps, ...settings } = source;
 
   return prisma.automation.create({
     data: {
@@ -65,6 +65,9 @@ export async function duplicateCampaign({
       name: buildDuplicateName(settings.name),
       isActive: false,
       reportShareSlug: generateReportShareSlug(),
+      // A JSON column reads back as null when unset, which Prisma will not
+      // write; the copy keeps the steps or leaves the column at its default.
+      sequenceSteps: sequenceSteps ?? undefined,
       trackedLinks: {
         // Numbered from the order just read, so the copy's buttons match
         // the original's even if the original's positions have gaps or ties.

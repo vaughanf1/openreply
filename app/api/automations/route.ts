@@ -1,3 +1,4 @@
+import { Prisma } from "@/app/generated/prisma/client";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { getCurrentWorkspaceId } from "@/lib/auth";
@@ -24,6 +25,12 @@ import {
 // immediately), so never cache it at the route or CDN layer.
 export const dynamic = "force-dynamic";
 
+const sequenceStepSchema = z.object({
+  message: z.string().min(1).max(1000),
+  buttonLabel: z.string().max(20).optional().nullable(),
+  buttonUrl: z.string().url().optional().nullable(),
+});
+
 const createAutomationSchema = z
   .object({
     name: z.string().min(1).max(100),
@@ -49,6 +56,7 @@ const createAutomationSchema = z
     // Minutes to wait before the follow-up. Capped at 24h so it stays inside
     // Instagram's messaging window.
     followUpDelayMinutes: z.number().int().min(0).max(1440).optional().default(0),
+    sequenceSteps: z.array(sequenceStepSchema).max(10).optional(),
     publicReplyEnabled: z.boolean().optional().default(false),
     publicReplyMessage: z.string().max(1000).optional().nullable(),
     publicReplyMessages: z
@@ -111,6 +119,7 @@ const updateAutomationSchema = z.object({
   followUpEnabled: z.boolean().optional(),
   followUpMessage: z.string().max(1000).optional().nullable(),
   followUpDelayMinutes: z.number().int().min(0).max(1440).optional(),
+  sequenceSteps: z.array(sequenceStepSchema).max(10).optional().nullable(),
   publicReplyEnabled: z.boolean().optional(),
   publicReplyMessage: z.string().max(1000).optional().nullable(),
   publicReplyMessages: z.array(z.string().max(1000)).max(10).optional(),
@@ -407,6 +416,7 @@ export async function POST(request: NextRequest) {
       followUpDelayMinutes: parsed.data.followUpEnabled
         ? parsed.data.followUpDelayMinutes
         : 0,
+      sequenceSteps: parsed.data.sequenceSteps ?? undefined,
       publicReplyEnabled: parsed.data.publicReplyEnabled,
       publicReplyMessages: parsed.data.publicReplyEnabled
         ? publicReplyList
@@ -524,6 +534,12 @@ export async function PATCH(request: NextRequest) {
     automationData.followUpMessage = null;
     automationData.followUpDelayMinutes = 0;
   }
+  // An explicit null clears the reply-driven steps; Prisma wants DbNull for that.
+  const { sequenceSteps, ...automationRest } = automationData;
+  const sequenceStepsData =
+    sequenceSteps === undefined
+      ? {}
+      : { sequenceSteps: sequenceSteps === null ? Prisma.DbNull : sequenceSteps };
   // Any-post / next-reel campaigns carry no specific post.
   if (automationData.matchAnyPost === true || automationData.pendingNextReel === true) {
     automationData.postId = null;
@@ -548,7 +564,7 @@ export async function PATCH(request: NextRequest) {
   const updated = await prisma.$transaction(async (tx) => {
     const campaign = await tx.automation.update({
       where: { id: automationId },
-      data: automationData,
+      data: { ...automationRest, ...sequenceStepsData },
     });
 
     await syncCampaignLinks(tx, {

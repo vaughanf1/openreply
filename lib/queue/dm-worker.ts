@@ -1444,7 +1444,132 @@ async function processFollowUp(job: Job<ProcessFollowUpJob>): Promise<void> {
       "[DM Worker] Failed to send follow-up message:",
       formatError(error)
     );
+    return;
   }
+
+  // The follow-up is a question: the person's next replies walk them through
+  // the campaign's sequence steps, so remember where they are. A later
+  // campaign that reaches the same person restarts them at its first step.
+  if (parseSequenceSteps(automation.sequenceSteps).length > 0) {
+    await prisma.sequenceState.upsert({
+      where: { automationId_userId: { automationId: automation.id, userId } },
+      create: {
+        workspaceId: automation.workspaceId,
+        automationId: automation.id,
+        instagramAccountId: automation.instagramAccountId,
+        userId,
+        nextPosition: 0,
+      },
+      update: { nextPosition: 0, lastMessageId: null },
+    });
+  }
+}
+
+export interface SequenceStep {
+  message: string;
+  buttonLabel?: string | null;
+  buttonUrl?: string | null;
+}
+
+/** The validated steps stored on Automation.sequenceSteps, or none. */
+export function parseSequenceSteps(value: unknown): SequenceStep[] {
+  if (!Array.isArray(value)) return [];
+  const steps: SequenceStep[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== "object") continue;
+    const step = item as Record<string, unknown>;
+    if (typeof step.message !== "string" || !step.message.trim()) continue;
+    steps.push({
+      message: step.message,
+      buttonLabel:
+        typeof step.buttonLabel === "string" && step.buttonLabel.trim()
+          ? step.buttonLabel.trim().slice(0, 20)
+          : null,
+      buttonUrl:
+        typeof step.buttonUrl === "string" && /^https?:\/\//.test(step.buttonUrl)
+          ? step.buttonUrl
+          : null,
+    });
+  }
+  return steps;
+}
+
+/**
+ * If the sender is partway through a campaign's reply-driven sequence, send
+ * them the next step and move them on. Returns true when the message was
+ * consumed by a sequence (whether or not a step was sent), false when the
+ * sender is in no sequence and the message should be matched as a keyword.
+ *
+ * Only one sequence is active per person: the most recently updated state.
+ * Once the last step has been sent the state stays at the end, so later
+ * replies fall through to the owner's inbox untouched.
+ */
+async function advanceSequence(job: Job<ProcessMessageJob>): Promise<boolean> {
+  const { instagramAccountId, messageId, senderId } = job.data;
+
+  const state = await prisma.sequenceState.findFirst({
+    where: {
+      userId: senderId,
+      automation: {
+        isActive: true,
+        instagramAccount: { instagramId: instagramAccountId },
+        ...connectionScope(job.data),
+      },
+    },
+    include: { automation: { include: { instagramAccount: true } } },
+    orderBy: { updatedAt: "desc" },
+  });
+  if (!state) return false;
+
+  const steps = parseSequenceSteps(state.automation.sequenceSteps);
+  if (state.nextPosition >= steps.length) return false;
+  // A retried job must not send the same step twice.
+  if (state.lastMessageId === messageId) return true;
+
+  const step = steps[state.nextPosition];
+  const { automation } = state;
+  if (!hasInstagramCredentials(automation.instagramAccount)) return true;
+
+  let context: InstagramContext;
+  try {
+    context = await createInstagramContext(
+      automation.instagramAccount,
+      `${job.id}:${automation.id}`
+    );
+  } catch {
+    return true;
+  }
+
+  try {
+    if (step.buttonUrl && step.buttonLabel) {
+      await sendDirectMessageWithLinkButton({
+        context,
+        instagramAccountId: automation.instagramAccount.instagramId,
+        userId: senderId,
+        text: step.message,
+        buttons: [{ title: step.buttonLabel, url: step.buttonUrl }],
+      });
+    } else {
+      await sendDirectMessage({
+        context,
+        instagramAccountId: automation.instagramAccount.instagramId,
+        userId: senderId,
+        message: step.message,
+      });
+    }
+  } catch (error) {
+    console.log(
+      `[DM Worker] Failed to send sequence step ${state.nextPosition} for ${automation.id}:`,
+      formatError(error)
+    );
+    return true;
+  }
+
+  await prisma.sequenceState.update({
+    where: { id: state.id },
+    data: { nextPosition: state.nextPosition + 1, lastMessageId: messageId },
+  });
+  return true;
 }
 
 /**
@@ -1457,6 +1582,10 @@ async function processFollowUp(job: Job<ProcessFollowUpJob>): Promise<void> {
  */
 async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
   const { instagramAccountId, messageId, messageText, senderId } = job.data;
+
+  // A reply from someone who is mid-sequence advances that sequence, and the
+  // reply is consumed: it must not also fire a keyword campaign.
+  if (await advanceSequence(job)) return;
 
   const automations = await prisma.automation.findMany({
     where: {
