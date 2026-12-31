@@ -86,6 +86,7 @@ model Workspace {
   webhookEvents     WebhookEvent[]
   operationalEvents OperationalEvent[]
   serviceKeys       ServiceKey[]
+  manychatArchive ManychatArchive[]
 
   @@index([ownerId])
 }
@@ -445,3 +446,13 @@ model PostbackDelivery {
   id String @id
   createdAt DateTime @default(now())
 }
+
+model ManychatArchive {
+  workspaceId String
+  kind        String
+  source      String
+  payload     Json
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  @@id([workspaceId, kind, source])
+}
+

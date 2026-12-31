@@ -30,6 +30,13 @@ export default async function LoginPage({
   }>;
 }) {
   const { t } = await getI18n();
+  if (process.env.PRIVATE_LOGIN === "1") return (
+    <main className="mx-auto max-w-md px-6 py-24">
+      <LogoMark className="size-10" />
+      <h1 className="mt-8 text-2xl font-semibold">GlassBox AI · OpenReply</h1>
+      <p className="mt-4">Private Instagram workspace. Open the Railway sign-in launcher on your Mac to access the dashboard.</p>
+    </main>
+  );
   if (await isPublicDemoHost()) {
     return (
       <div className={`${siteClass} auth`}>

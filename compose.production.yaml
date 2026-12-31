@@ -1,0 +1,29 @@
+# Docker Compose 2.24.4+ overlay after docker-compose.yml and docker-compose.app.yml
+services:
+  postgres:
+    ports: !reset []
+    environment:
+      POSTGRES_PASSWORD: ${PG_SECRET:?set random hex database password}
+  redis:
+    ports: !reset []
+    command: ["redis-server","--appendonly","yes","--maxmemory-policy","noeviction"]
+  web:
+    ports: !reset []
+    environment: &runtime
+      DATABASE_URL: postgresql://postgres:${PG_SECRET:?}@postgres:5432/openreply
+      NEXTAUTH_URL: https://${PUBLIC_HOST:?}
+      ALLOWED_EMAILS: ${OWNER_EMAIL:?}
+  worker:
+    environment: *runtime
+  cron:
+    environment:
+      <<: *runtime
+      CRON_BASE_URL: http://web:3000
+  gateway:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    command: ["caddy","reverse-proxy","--from","${PUBLIC_HOST:?}","--to","web:3000"]
+    ports: ["80:80","443:443"]
+    volumes: ["certificates:/data"]
+volumes:
+  certificates:
