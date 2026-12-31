@@ -1642,6 +1642,10 @@ async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
   // reply is consumed: it must not also fire a keyword campaign.
   if (await advanceSequence(job)) return;
 
+  // An attachment-only message (voice note, photo, sticker) has no text to
+  // match a keyword against; it only mattered to a sequence, handled above.
+  if (!messageText.trim()) return;
+
   const automations = await prisma.automation.findMany({
     where: {
       ...connectionScope(job.data),

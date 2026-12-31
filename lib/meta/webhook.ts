@@ -219,12 +219,18 @@ export function parseMessageEvents(
         continue;
       }
 
-      const text = message.text?.trim();
+      const text = message.text?.trim() ?? "";
       const messageId = message.mid;
       const senderId = messaging.sender?.id;
       const accountId = entry.id ?? messaging.recipient?.id;
 
-      if (!text || !messageId || !senderId || !accountId) continue;
+      // A message with neither text nor an attachment carries nothing to act
+      // on. One with only an attachment (a voice note, photo or sticker) is
+      // kept with empty text: it cannot match a keyword, but it is still a
+      // reply, and a reply-driven sequence must advance on it.
+      const hasAttachment = (message.attachments?.length ?? 0) > 0;
+      if ((!text && !hasAttachment) || !messageId || !senderId || !accountId)
+        continue;
       // Ignore anything the connected account sent to itself.
       if (senderId === accountId) continue;
 

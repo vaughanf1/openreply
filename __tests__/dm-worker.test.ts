@@ -2254,6 +2254,28 @@ describe("DM Worker — reply-driven sequence steps", () => {
     });
   });
 
+  it("advances on a voice note or other attachment-only reply", async () => {
+    mockPrisma.sequenceState.findFirst.mockResolvedValue(stateAt(0));
+    const processor = getProcessor();
+    await processor(messageJob({ messageId: "mid_voice", messageText: "" }));
+
+    expect(mockSendDirectMessage).toHaveBeenCalledWith(
+      expect.anything(),
+      "ig_456",
+      "commenter_999",
+      "Nice one. What's the strategy?"
+    );
+  });
+
+  it("does not keyword-match an attachment-only message outside a sequence", async () => {
+    mockPrisma.sequenceState.findFirst.mockResolvedValue(null);
+    const processor = getProcessor();
+    await processor(messageJob({ messageId: "mid_voice", messageText: "" }));
+
+    expect(mockPrisma.automation.findMany).not.toHaveBeenCalled();
+    expect(mockSendDirectMessage).not.toHaveBeenCalled();
+  });
+
   it("does not resend a step when the same message is retried", async () => {
     mockPrisma.sequenceState.findFirst.mockResolvedValue(
       stateAt(1, "mid_reply_1")
