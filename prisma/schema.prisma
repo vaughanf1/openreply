@@ -223,6 +223,11 @@ model Automation {
   // the same person: [{ message, buttonLabel?, buttonUrl? }, ...]. Each reply
   // advances the person one step; the state lives in SequenceState.
   sequenceSteps Json?
+  // AI setter: when on (and ANTHROPIC_API_KEY is set) a model writes the replies
+  // after the follow-up question; sequenceSteps stay as the fallback.
+  aiSetter      Boolean @default(false)
+  // The owner's facts for the model: offers, prices, what a call is.
+  aiSetterBrief String?
   publicReplyEnabled Boolean @default(false)
   publicReplyMessage String?
   publicReplyMessages String[] @default([])
@@ -472,6 +477,9 @@ model SequenceState {
   userId             String
   nextPosition       Int      @default(0)
   lastMessageId      String?
+  // AI setter only: the conversation so far, and active | handoff | done | stopped.
+  aiTranscript       Json?
+  aiStatus           String?
   createdAt          DateTime @default(now())
   updatedAt          DateTime @updatedAt
 

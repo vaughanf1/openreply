@@ -20,6 +20,14 @@ import {
   type ProcessFollowUpJob,
 } from "./client";
 import { prisma } from "@/lib/db/client";
+import { Prisma } from "@/app/generated/prisma/client";
+import {
+  AI_SETTER_MAX_TURNS,
+  aiSetterConfigured,
+  decideSetterReply,
+  parseTranscript,
+  type TranscriptEntry,
+} from "@/lib/setter/ai-setter";
 import {
   MetaApiError,
   RateLimitError,
@@ -1450,7 +1458,7 @@ async function processFollowUp(job: Job<ProcessFollowUpJob>): Promise<void> {
   // The follow-up is a question: the person's next replies walk them through
   // the campaign's sequence steps, so remember where they are. A later
   // campaign that reaches the same person restarts them at its first step.
-  if (parseSequenceSteps(automation.sequenceSteps).length > 0) {
+  if (parseSequenceSteps(automation.sequenceSteps).length > 0 || automation.aiSetter) {
     await prisma.sequenceState.upsert({
       where: { automationId_userId: { automationId: automation.id, userId } },
       create: {
@@ -1460,7 +1468,12 @@ async function processFollowUp(job: Job<ProcessFollowUpJob>): Promise<void> {
         userId,
         nextPosition: 0,
       },
-      update: { nextPosition: 0, lastMessageId: null },
+      update: {
+        nextPosition: 0,
+        lastMessageId: null,
+        aiTranscript: Prisma.DbNull,
+        aiStatus: null,
+      },
     });
   }
 }
@@ -1541,10 +1554,26 @@ async function advanceSequence(job: Job<ProcessMessageJob>): Promise<boolean> {
         ...connectionScope(job.data),
       },
     },
-    include: { automation: { include: { instagramAccount: true } } },
+    include: {
+      automation: {
+        include: {
+          instagramAccount: true,
+          trackedLinks: {
+            select: { label: true, destinationUrl: true, position: true },
+            orderBy: { position: "asc" },
+          },
+        },
+      },
+    },
     orderBy: { updatedAt: "desc" },
   });
   if (!state) return false;
+
+  // A campaign with the AI setter on has its replies written by a model. With
+  // no API key configured it quietly stays on the fixed steps below.
+  if (state.automation.aiSetter && aiSetterConfigured()) {
+    return advanceAiSetter(job, state);
+  }
 
   const steps = parseSequenceSteps(state.automation.sequenceSteps);
   if (state.nextPosition >= steps.length) return false;
@@ -1623,6 +1652,204 @@ async function advanceSequence(job: Job<ProcessMessageJob>): Promise<boolean> {
   await prisma.sequenceState.update({
     where: { id: state.id },
     data: { nextPosition: state.nextPosition + 1, lastMessageId: messageId },
+  });
+  return true;
+}
+
+/** Pause before an AI-written reply, so it lands like a person typing. */
+function aiSetterDelayMs(): number {
+  const configured = Number(process.env.AI_SETTER_DELAY_SECONDS);
+  const seconds =
+    process.env.AI_SETTER_DELAY_SECONDS && Number.isFinite(configured) && configured >= 0
+      ? Math.min(configured, 30)
+      : 9;
+  return seconds * 1000;
+}
+
+type AiSetterState = {
+  id: string;
+  nextPosition: number;
+  lastMessageId: string | null;
+  updatedAt?: Date | null;
+  aiTranscript?: unknown;
+  aiStatus?: string | null;
+  automation: {
+    id: string;
+    name: string;
+    followUpMessage: string | null;
+    sequenceSteps: unknown;
+    aiSetterBrief: string | null;
+    instagramAccount: Parameters<typeof createInstagramContext>[0] & { instagramId: string };
+    trackedLinks?: { label: string | null; destinationUrl: string; position: number }[];
+  };
+};
+
+/**
+ * The AI-written version of a sequence: every reply is recorded, then after a
+ * short pause a model reads the whole conversation and writes the next
+ * message, offers the call or the community, closes, or hands over to a human.
+ * Returns true while the conversation is the setter's, false once it is over
+ * so later messages reach the owner's inbox and the keyword matcher untouched.
+ */
+async function advanceAiSetter(
+  job: Job<ProcessMessageJob>,
+  state: AiSetterState
+): Promise<boolean> {
+  const { messageId, messageText, senderId } = job.data;
+  const { automation } = state;
+  if ((state.aiStatus ?? "active") !== "active") return false;
+  // A retried job must not answer the same message twice.
+  if (state.lastMessageId === messageId) return true;
+
+  const asJson = (entries: TranscriptEntry[]) => entries as unknown as Prisma.InputJsonValue;
+  const transcript = parseTranscript(state.aiTranscript);
+  const recorded = transcript.some((entry) => entry.id === messageId);
+  const withReply: TranscriptEntry[] = recorded
+    ? transcript
+    : [
+        ...transcript,
+        {
+          role: "them",
+          text: messageText.trim() || "[sent a voice note or attachment]",
+          id: messageId,
+          at: new Date().toISOString(),
+        },
+      ];
+
+  // "Stop" always wins, even while an answer to an earlier message is pending.
+  if (isStopReply(messageText)) {
+    await prisma.sequenceState.update({
+      where: { id: state.id },
+      data: { aiTranscript: asJson(withReply), aiStatus: "stopped", lastMessageId: messageId },
+    });
+    return true;
+  }
+
+  // While an earlier message is waiting out its pause, this one is part of the
+  // same answer: record it for the model to read, send nothing for it.
+  const sinceUpdateMs = state.updatedAt
+    ? Date.now() - new Date(state.updatedAt).getTime()
+    : Number.POSITIVE_INFINITY;
+  const pending = state.lastMessageId?.startsWith(PENDING_PREFIX) ?? false;
+  const ownPending = state.lastMessageId === PENDING_PREFIX + messageId;
+  if (pending && !ownPending && sinceUpdateMs < PENDING_STALE_MS) {
+    if (!recorded) {
+      await prisma.sequenceState.update({
+        where: { id: state.id },
+        data: { aiTranscript: asJson(withReply) },
+      });
+    }
+    return true;
+  }
+
+  const handOff = async (entries: TranscriptEntry[], reason: string) => {
+    console.log(`[AI Setter] Handing ${automation.id} / ${senderId} to a human: ${reason}`);
+    await prisma.sequenceState.update({
+      where: { id: state.id },
+      data: { aiTranscript: asJson(entries), aiStatus: "handoff", lastMessageId: messageId },
+    });
+    return true;
+  };
+
+  if (!hasInstagramCredentials(automation.instagramAccount)) return true;
+  if (state.nextPosition >= AI_SETTER_MAX_TURNS) return handOff(withReply, "message cap reached");
+
+  // Claim the reply, then pause: quick follow-up messages land in the transcript meanwhile.
+  await prisma.sequenceState.update({
+    where: { id: state.id },
+    data: { aiTranscript: asJson(withReply), lastMessageId: PENDING_PREFIX + messageId },
+  });
+  const delayMs = aiSetterDelayMs();
+  if (delayMs) await new Promise((resolve) => setTimeout(resolve, delayMs));
+
+  const fresh = await prisma.sequenceState.findUnique({ where: { id: state.id } });
+  if (
+    !fresh ||
+    (fresh.aiStatus ?? "active") !== "active" ||
+    fresh.lastMessageId !== PENDING_PREFIX + messageId
+  ) {
+    return true;
+  }
+  const conversation = parseTranscript(fresh.aiTranscript);
+
+  const links = automation.trackedLinks ?? [];
+  const steps = parseSequenceSteps(automation.sequenceSteps);
+  const callStep = [...steps].reverse().find((step) => step.buttonUrl && step.buttonLabel);
+  const communityLink = links.find((link) => link.position === 1 && link.label);
+  const freeLink = links.find((link) => link.position === 0);
+
+  const decision = await decideSetterReply(
+    {
+      campaignName: automation.name,
+      openingQuestion: automation.followUpMessage,
+      alreadySent: [
+        freeLink ? `the free resource they asked for (${freeLink.destinationUrl})` : null,
+        communityLink ? `a "${communityLink.label}" button to the community` : null,
+      ].filter((line): line is string => Boolean(line)),
+      canOfferCall: Boolean(callStep),
+      canOfferCommunity: Boolean(communityLink),
+      brief: automation.aiSetterBrief,
+      turnsLeft: AI_SETTER_MAX_TURNS - state.nextPosition,
+    },
+    conversation
+  );
+  if (!decision) return handOff(conversation, "no usable reply from the model");
+  if (decision.action === "handoff") return handOff(conversation, "the model asked for a human");
+
+  const button =
+    decision.action === "offer_call" && callStep
+      ? { title: callStep.buttonLabel!, url: callStep.buttonUrl! }
+      : decision.action === "offer_community" && communityLink
+        ? { title: communityLink.label!.slice(0, 20), url: communityLink.destinationUrl }
+        : null;
+
+  if (decision.message) {
+    let context: InstagramContext;
+    try {
+      context = await createInstagramContext(
+        automation.instagramAccount,
+        `${job.id}:${automation.id}`
+      );
+    } catch {
+      return handOff(conversation, "Instagram connection unavailable");
+    }
+    try {
+      if (button) {
+        await sendDirectMessageWithLinkButton({
+          context,
+          instagramAccountId: automation.instagramAccount.instagramId,
+          userId: senderId,
+          text: decision.message,
+          buttons: [button],
+        });
+      } else {
+        await sendDirectMessage({
+          context,
+          instagramAccountId: automation.instagramAccount.instagramId,
+          userId: senderId,
+          message: decision.message,
+        });
+      }
+    } catch (error) {
+      console.log(`[AI Setter] Failed to send for ${automation.id}:`, formatError(error));
+      return handOff(conversation, "send failed");
+    }
+  }
+
+  const sent: TranscriptEntry[] = decision.message
+    ? [
+        ...conversation,
+        { role: "us", text: decision.message, action: decision.action, at: new Date().toISOString() },
+      ]
+    : conversation;
+  await prisma.sequenceState.update({
+    where: { id: state.id },
+    data: {
+      aiTranscript: asJson(sent),
+      aiStatus: decision.action === "end" ? "done" : "active",
+      nextPosition: state.nextPosition + 1,
+      lastMessageId: messageId,
+    },
   });
   return true;
 }

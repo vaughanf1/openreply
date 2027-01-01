@@ -46,6 +46,7 @@ const {
       findFirst: vi.fn(),
       update: vi.fn(),
       upsert: vi.fn(),
+      findUnique: vi.fn(),
     },
   },
   mockSendPrivateReply: vi.fn(),
@@ -100,6 +101,16 @@ vi.mock("@/lib/meta/client", () => ({
   RateLimitError: class RateLimitError extends Error {
     name = "RateLimitError";
   },
+}));
+
+const { mockDecideSetterReply, mockAiSetterConfigured } = vi.hoisted(() => ({
+  mockDecideSetterReply: vi.fn(),
+  mockAiSetterConfigured: vi.fn(() => false),
+}));
+vi.mock("@/lib/setter/ai-setter", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/setter/ai-setter")>()),
+  decideSetterReply: mockDecideSetterReply,
+  aiSetterConfigured: mockAiSetterConfigured,
 }));
 
 vi.mock("@/lib/meta/oauth", () => ({
@@ -2389,8 +2400,180 @@ describe("DM Worker — reply-driven sequence steps", () => {
             userId: "commenter_999",
           },
         },
-        update: { nextPosition: 0, lastMessageId: null },
+        update: expect.objectContaining({ nextPosition: 0, lastMessageId: null, aiStatus: null }),
       })
     );
+  });
+
+  describe("AI setter", () => {
+    const aiAutomation = {
+      ...sequenceAutomation,
+      name: "Replay reel",
+      aiSetter: true,
+      aiSetterBrief: "Calls are with Maxim.",
+      followUpMessage: "What are you building?",
+      trackedLinks: [
+        { label: "Replay project", destinationUrl: "https://example.com/free", position: 0 },
+        { label: "Join Grey Matter", destinationUrl: "https://example.com/community", position: 1 },
+      ],
+    };
+    const aiState = (over: Record<string, unknown> = {}) => ({
+      ...stateAt(0),
+      automation: aiAutomation,
+      aiTranscript: null,
+      aiStatus: null,
+      ...over,
+    });
+    const lastUpdate = () => mockPrisma.sequenceState.update.mock.calls.at(-1)![0].data;
+    const sentText = () =>
+      JSON.stringify([
+        ...mockSendDirectMessage.mock.calls,
+        ...mockSendDirectMessageWithLinkButton.mock.calls,
+      ]);
+
+    beforeEach(() => {
+      process.env.AI_SETTER_DELAY_SECONDS = "0";
+      mockAiSetterConfigured.mockReturnValue(true);
+      mockDecideSetterReply.mockReset();
+      // The re-read after the pause sees whatever the claim wrote.
+      mockPrisma.sequenceState.findUnique.mockImplementation(async () => {
+        const claim = mockPrisma.sequenceState.update.mock.calls.at(-1)![0].data;
+        return { aiStatus: null, ...claim };
+      });
+    });
+    afterEach(() => {
+      delete process.env.AI_SETTER_DELAY_SECONDS;
+      mockAiSetterConfigured.mockReturnValue(false);
+    });
+
+    it("sends the model's reply and saves both sides of the conversation", async () => {
+      mockPrisma.sequenceState.findFirst.mockResolvedValue(aiState());
+      mockDecideSetterReply.mockResolvedValue({ action: "reply", message: "Nice. Is it live yet?" });
+      await getProcessor()(messageJob());
+
+      const [ctx, conversation] = mockDecideSetterReply.mock.calls[0];
+      expect(ctx).toMatchObject({
+        campaignName: "Replay reel",
+        openingQuestion: "What are you building?",
+        canOfferCall: true,
+        canOfferCommunity: true,
+        brief: "Calls are with Maxim.",
+      });
+      expect(conversation).toEqual([
+        expect.objectContaining({ role: "them", text: "I'm building a breakout bot", id: "mid_reply_1" }),
+      ]);
+      expect(sentText()).toContain("Nice. Is it live yet?");
+      expect(mockSendDirectMessageWithLinkButton).not.toHaveBeenCalled();
+      expect(lastUpdate()).toMatchObject({ aiStatus: "active", nextPosition: 1, lastMessageId: "mid_reply_1" });
+      expect(lastUpdate().aiTranscript.map((e: { role: string }) => e.role)).toEqual(["them", "us"]);
+      expect(mockPrisma.automation.findMany).not.toHaveBeenCalled();
+    });
+
+    it("attaches the call button when the model offers a call", async () => {
+      mockPrisma.sequenceState.findFirst.mockResolvedValue(aiState());
+      mockDecideSetterReply.mockResolvedValue({ action: "offer_call", message: "Worth a quick call." });
+      await getProcessor()(messageJob());
+
+      expect(mockSendDirectMessage).not.toHaveBeenCalled();
+      expect(sentText()).toContain("https://example.com/call");
+      expect(sentText()).toContain("Worth a quick call.");
+    });
+
+    it("attaches the community button when the model offers the community", async () => {
+      mockPrisma.sequenceState.findFirst.mockResolvedValue(aiState());
+      mockDecideSetterReply.mockResolvedValue({ action: "offer_community", message: "This is the place." });
+      await getProcessor()(messageJob());
+      expect(sentText()).toContain("https://example.com/community");
+    });
+
+    it("sends nothing and hands over when the model asks for a human", async () => {
+      mockPrisma.sequenceState.findFirst.mockResolvedValue(aiState());
+      mockDecideSetterReply.mockResolvedValue({ action: "handoff", message: "" });
+      await getProcessor()(messageJob());
+
+      expect(mockSendDirectMessage).not.toHaveBeenCalled();
+      expect(mockSendDirectMessageWithLinkButton).not.toHaveBeenCalled();
+      expect(lastUpdate()).toMatchObject({ aiStatus: "handoff", lastMessageId: "mid_reply_1" });
+    });
+
+    it("hands over without sending when the model gives nothing usable", async () => {
+      mockPrisma.sequenceState.findFirst.mockResolvedValue(aiState());
+      mockDecideSetterReply.mockResolvedValue(null);
+      await getProcessor()(messageJob());
+      expect(mockSendDirectMessage).not.toHaveBeenCalled();
+      expect(lastUpdate()).toMatchObject({ aiStatus: "handoff" });
+    });
+
+    it("stops for good on a stop reply, without asking the model", async () => {
+      mockPrisma.sequenceState.findFirst.mockResolvedValue(aiState());
+      await getProcessor()(messageJob({ messageText: "not interested" }));
+      expect(mockDecideSetterReply).not.toHaveBeenCalled();
+      expect(mockSendDirectMessage).not.toHaveBeenCalled();
+      expect(lastUpdate()).toMatchObject({ aiStatus: "stopped" });
+    });
+
+    it("records a second quick message for the model but does not answer it separately", async () => {
+      mockPrisma.sequenceState.findFirst.mockResolvedValue(
+        aiState({
+          lastMessageId: "pending:mid_reply_1",
+          updatedAt: new Date(),
+          aiTranscript: [{ role: "them", text: "first", id: "mid_reply_1" }],
+        })
+      );
+      await getProcessor()(messageJob({ messageId: "mid_reply_1b", messageText: "second" }));
+      expect(mockDecideSetterReply).not.toHaveBeenCalled();
+      expect(mockSendDirectMessage).not.toHaveBeenCalled();
+      expect(lastUpdate().aiTranscript.map((e: { text: string }) => e.text)).toEqual(["first", "second"]);
+      expect(lastUpdate().lastMessageId).toBeUndefined();
+    });
+
+    it("sends nothing if the person said stop during the pause", async () => {
+      mockPrisma.sequenceState.findFirst.mockResolvedValue(aiState());
+      mockPrisma.sequenceState.findUnique.mockResolvedValue({ aiStatus: "stopped", lastMessageId: "mid_stop" });
+      await getProcessor()(messageJob());
+      expect(mockDecideSetterReply).not.toHaveBeenCalled();
+      expect(mockSendDirectMessage).not.toHaveBeenCalled();
+    });
+
+    it("hands over at the message cap instead of replying", async () => {
+      mockPrisma.sequenceState.findFirst.mockResolvedValue(aiState({ nextPosition: 8 }));
+      await getProcessor()(messageJob());
+      expect(mockDecideSetterReply).not.toHaveBeenCalled();
+      expect(mockSendDirectMessage).not.toHaveBeenCalled();
+      expect(lastUpdate()).toMatchObject({ aiStatus: "handoff" });
+    });
+
+    it("leaves later messages alone once the conversation is over", async () => {
+      mockPrisma.sequenceState.findFirst.mockResolvedValue(aiState({ aiStatus: "handoff" }));
+      mockPrisma.automation.findMany.mockResolvedValue([]);
+      await getProcessor()(messageJob({ messageId: "mid_later" }));
+      expect(mockDecideSetterReply).not.toHaveBeenCalled();
+      expect(mockPrisma.automation.findMany).toHaveBeenCalled();
+    });
+
+    it("waits out the pause before replying", async () => {
+      process.env.AI_SETTER_DELAY_SECONDS = "10";
+      vi.useFakeTimers();
+      try {
+        mockPrisma.sequenceState.findFirst.mockResolvedValue(aiState());
+        mockDecideSetterReply.mockResolvedValue({ action: "reply", message: "Got it." });
+        const run = getProcessor()(messageJob());
+        await vi.advanceTimersByTimeAsync(9_000);
+        expect(mockDecideSetterReply).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1_500);
+        await run;
+        expect(sentText()).toContain("Got it.");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("stays on the fixed steps when no API key is configured", async () => {
+      mockAiSetterConfigured.mockReturnValue(false);
+      mockPrisma.sequenceState.findFirst.mockResolvedValue(aiState());
+      await getProcessor()(messageJob());
+      expect(mockDecideSetterReply).not.toHaveBeenCalled();
+      expect(sentText()).toContain("Nice one. What's the strategy?");
+    });
   });
 });
